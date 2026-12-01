@@ -10,7 +10,7 @@ audience — the theater name, colors, and logo — is fully configurable per
 installation (see [Branding your installation](#branding-your-installation)
 below); nothing in this project is tied to any specific venue.
 
-**Version 0.9.6.** What changed, version by version: `CHANGES.md`.
+**Version 0.9.7.** What changed, version by version: `CHANGES.md`.
 
 **New to this?** [GETTING_STARTED.md](GETTING_STARTED.md) walks through
 everything from the shopping list to the first show, with no Linux
@@ -388,7 +388,8 @@ won't issue one for a private LAN address), **each new device will show
 a one-time "connection not private" warning** the first time it
 connects — tapping through it (usually "Advanced" → "Proceed anyway") is
 expected, not a sign anything is broken. Most browsers remember that
-choice afterward.
+choice afterward, until the certificate is renewed (about once a year):
+then each device sees the warning once more.
 
 By default the real app runs on port **3443** (`https://192.168.1.42:3443`),
 with plain port 3000 redirecting there automatically — so even an old
@@ -436,7 +437,7 @@ npm start
 
 You should see:
 ```
-✅ WordLight 0.9.6 server running!
+✅ WordLight 0.9.7 server running!
    HTTPS:    generating self-signed certificate for: 192.168.1.42, 127.0.0.1
    HTTPS:    certificate generated successfully
    Home:     https://192.168.1.xx:3443/home
@@ -793,6 +794,7 @@ password.
 - The `/api/qr` QR code uses the incoming `Host` header, so it works correctly for both local IP addresses and public domain names.
 - OSC uses UDP (not HTTP) — port `3001` must be reachable from your lighting/sound board on the local network.
 - The HTTPS certificate is self-signed and automatically covers every IP address the Pi currently has (checked and regenerated on each startup if needed) — see step 4 in Quick Start above for what that means for end users.
+- The certificate is valid for 365 days and carries the "server authentication" use, because iPhones (Safari and Chrome alike) refuse any certificate valid for more than 825 days or without it, self-signed or not ([Apple's rules](https://support.apple.com/103769)). WordLight makes a new one on start, and checks once a day while running, when 30 days or fewer are left or the old one breaks those rules; a running server switches to it without dropping anyone, and the Script Converter (which uses the same certificate) is restarted through pm2 so its page uses it too.
 
 ---
 
@@ -804,6 +806,7 @@ password.
 | Port 3443 (HTTPS) or 3000 (redirect) blocked | Try `HTTPS_PORT=8443` and/or `PORT=8080` in `.env` |
 | `EACCES: permission denied` on port 80/443 | Run `sudo setcap 'cap_net_bind_service=+ep' $(which node)` — see step 4 above. This is also needed again after Node is upgraded via `apt`. |
 | Browser shows "connection not private" | Expected on first connection from each device — the certificate is self-signed. Tap "Advanced" → "Proceed anyway" (wording varies by browser). |
+| iPhone shows `NET::ERR_CERT_VALIDITY_TOO_LONG` (Chrome) or won't open the page (Safari) | The certificate is from WordLight 0.9.7 or older, which made 10-year ones that iPhones refuse. Update WordLight: on its next start it makes a new one-year certificate by itself (`pm2 logs wordlight` says why). Each device then sees the usual warning once. |
 | Server starts but says "Falling back to plain HTTP" | Certificate generation failed — usually means `openssl` isn't installed. Run `sudo apt-get install -y openssl` and restart the server. |
 | Need to turn HTTPS off while troubleshooting | Set `HTTPS_ENABLED=false` in `.env` and restart — runs plain HTTP only until you set it back |
 | Session not persisting | Make sure `SESSION_SECRET` is set in `.env` |

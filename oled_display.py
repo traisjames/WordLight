@@ -203,6 +203,10 @@ I2C_PORT    = 1      # I2C bus (almost always 1 on a Pi)
 DISP_WIDTH  = 128
 DISP_HEIGHT = 64
 
+# When no display is found at startup, wait this many seconds between
+# checks instead of exiting (an exit makes PM2 restart us in a tight loop).
+DISPLAY_RETRY_INTERVAL = 30
+
 
 # ── Pages ─────────────────────────────────────────────────────────────────────
 # (label shown on screen, URL route). K1 cycles through these in order.
@@ -879,14 +883,42 @@ def main():
     global screen_on
 
     # ── Initialise OLED ───────────────────────────────────────────────────────
+    #
+    # If the display isn't connected (unplugged, wiring fault, I2C off), do
+    # NOT return/exit here. A clean exit makes PM2 restart this script
+    # straight away, and with nothing to find that loops forever at 100% CPU
+    # (hundreds of thousands of restarts). Instead, stay running and check
+    # again every DISPLAY_RETRY_INTERVAL seconds, then carry on normally as
+    # soon as the display appears (so it can also be plugged in later).
+    # The failure is logged once, not on every attempt, so the log in /tmp
+    # doesn't fill up RAM.
+    warned = False
     try:
-        serial = i2c(port=I2C_PORT, address=I2C_ADDRESS)
-        device = ssd1306(serial, width=DISP_WIDTH, height=DISP_HEIGHT)
-    except Exception as exc:
-        print(f'[OLED] Failed to open display at 0x{I2C_ADDRESS:02X}: {exc}')
-        print('[OLED] Check I2C is enabled (sudo raspi-config) and wiring.')
-        print('[OLED] Run: sudo i2cdetect -y 1   to list detected devices.')
+        while device is None:
+            serial = None
+            try:
+                serial = i2c(port=I2C_PORT, address=I2C_ADDRESS)
+                device = ssd1306(serial, width=DISP_WIDTH, height=DISP_HEIGHT)
+            except Exception as exc:
+                # Close a half-opened I2C bus so repeated retries don't
+                # leak file handles.
+                if serial is not None:
+                    try:
+                        serial.cleanup()
+                    except Exception:
+                        pass
+                if not warned:
+                    warned = True
+                    print(f'[OLED] Failed to open display at 0x{I2C_ADDRESS:02X}: {exc}')
+                    print('[OLED] Check I2C is enabled (sudo raspi-config) and wiring.')
+                    print('[OLED] Run: sudo i2cdetect -y 1   to list detected devices.')
+                    print(f'[OLED] Display not connected? Checking again every {DISPLAY_RETRY_INTERVAL}s.')
+                time.sleep(DISPLAY_RETRY_INTERVAL)
+    except KeyboardInterrupt:
+        print('[OLED] Shutting down (signal) while waiting for the display')
         return
+    if warned:
+        print('[OLED] Display found — starting up')
 
     # ── Initialise buttons via direct lgpio polling ──────────────────────────
     #

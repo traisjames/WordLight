@@ -9,8 +9,9 @@ show. If a caption file can run code in every audience phone, that matters.
 
 A second test, `test-readers.js`, covers the other public door: **someone on
 the venue network pretends to be an audience phone.** It checks that such a
-device can't read the script, fill the server's memory, or forge rows in the
-session log. See "Running the reader test" below.
+device can't read the script, fill the server's memory, forge rows in the
+session log, send the server a script, or move the show. See "Running the
+reader test" below.
 
 ## Where this folder goes
 
@@ -111,14 +112,18 @@ node test-readers.js
 A reader (an audience phone or tablet) needs no login and chooses its own ID in
 the address it connects with, so anyone on the venue network can write a
 program that pretends to be one. This test starts the real `server.js` on a
-throwaway port and checks what such a device can do. It takes about five
+throwaway port and checks what such a device can do. It takes about ten
 seconds. Exit code 0 = all clear, 1 = a check failed, 2 = it couldn't run.
 
 | What | What is checked |
 |---|---|
 | `GET /api/state` | Refused without a login, and for the editor login; the admin login still gets the full state. A reader is sent the few lines it shows, never the script. (A marker hidden in a line far from the one on show tells whether any of the script came back; nothing of the script is printed) |
-| Ordinary IDs | All six kinds of ID, and one with no known prefix, are counted under their own kind; the backstage kinds join the backstage room; renamed devices (spaces, `&`, accents, an emoji, Japanese) are counted and come through the CSV log intact |
-| Odd and hostile IDs | No ID, an empty ID and an ID sent twice still get their captions and crash nothing. A line break or other control characters in an ID can't start a row of their own in the CSV log. An ID of 10,000 characters is kept to `MAX_READER_ID_LENGTH` |
+| A bad script | Sent as the controller: 20,001 lines, a line of 5,001 characters, an entry that isn't text (a number, null, an object, a list, true), something that isn't a list at all, a script from a reader's socket, and one over the socket's 10 MB limit are each refused, with a message that names the line where there is one. None of them replaces the script on show or sends the readers anything. Exactly 20,000 lines, and a line of exactly 5,000 characters, are accepted |
+| Who may move the show | A controller or logging socket with no login, with the editor login, or of a kind that doesn't exist is refused. A reader that sends `update-index`, `update-live-text`, `set-intermission` (with data, and with none) or the converter's pause and resume changes nothing, and the other readers hear nothing. The same event from the real controller does move the line, so the others could have noticed |
+| An event with no data | A logged-in controller that sends `update-index`, `update-live-text` or `set-intermission` with no data at all, or with null, is ignored, and the server keeps running. Each event goes to a server of its own, so one that stopped the server could not end the run for the checks after it |
+| Ordinary IDs | All six kinds of ID, and one with no known prefix, are counted under their own kind; the backstage kinds join the backstage room; renamed devices (spaces, `&`, `#`, brackets) are counted and come through the CSV log intact |
+| Odd and hostile IDs | No ID, an empty ID and an ID sent twice still get their captions and crash nothing. IDs are cut down to printable ASCII: a name with accents, an emoji and Japanese keeps its ASCII part, and line breaks, Unicode line separators, text-direction marks and control characters can't start a row of their own in the CSV log. An ID of 10,000 characters is kept to `MAX_READER_ID_LENGTH` |
+| The CSV log | Every row is a timestamp and one line of printable ASCII. An ID that starts with `=`, `+`, `-` or `@` (also with a space or a `"` first, and a command-style one) is still there to read, and a spreadsheet reads it as text, never as a formula |
 | Memory | 1,000 readers with 12,000-character IDs, then 1,000 with normal IDs in very long addresses. Afterwards the server's live memory (measured after a garbage collection, not the size the operating system shows) must have grown by under 4 MB. This is what catches an ID that was cut short but still keeps its long original alive |
 | The limit | With `MAX_UNIQUE_READER_IDS` lowered to 5 for this one run: 9 readers connect, 5 are counted, all 9 get their captions, one warning is logged, and Reset starts the count again |
 
@@ -140,54 +145,53 @@ the kinds of reader out of `server.js`, so it follows them when they change.
 ### Results as of the last run
 
 ```
-WordLight 0.9.6   PASS — all 36 checks passed
-                  (live memory grew 1.3 MB and 0.3 MB; the limit is 4 MB)
+WordLight 0.9.7   PASS — all 69 checks passed
+                  (live memory grew about 1.3 MB and 0.3 MB; the limit is 4 MB)
 
-WordLight 0.9.5   FAIL — 9 of 31 checks failed
+WordLight 0.9.6   FAIL — 9 of 69 checks failed
+                  non-ASCII characters reached the log
+                  all 8 IDs that start with = + - or @ would run as formulas
+                  an event with no data stopped the server (three checks)
+
+WordLight 0.9.5   FAIL — 16 of 64 checks failed
                   GET /api/state answered anyone with the whole script
                   a line break in an ID added a row to the CSV log
                   a 10,000-character ID was kept whole
                   live memory grew 12.8 MB and 11.9 MB
                   no limit on remembered IDs
+                  and the things that fail on 0.9.6
 ```
 
-To make sure the checks can fail, each fix was taken out of a copy of 0.9.6 in
-turn, and the test failed on exactly that fix. Without the copy of the ID
-string (the cut-down ID still keeps the long original in memory) both memory
-checks fail. Without removing control characters the CSV checks fail. With
-`/api/state` public again its three checks fail. Without the limit the limit
-checks fail.
+To make sure the checks can fail, 26 weakened copies of the current server were
+made, each with one thing taken out, and every one was caught by the check meant
+for it. Without the copy of the ID string (the cut-down ID still keeps the long
+original in memory) both memory checks fail. With `/api/state` public again its
+three checks fail. Without the limit on remembered IDs, or the cut in an ID's
+length, or the cut to ASCII, those checks fail. In the CSV log, three weakened
+versions are each caught: no quotes around a cell with a `"`, no `'` in front of
+a formula, and white space before the sign not caught; and a log that doesn't
+use `csvCell()` at all fails both formula checks. In `load-script`, taking out
+the line count, the line length, the text check, the list check, or the
+controller-only check each fails its own check, and so do the two edges (`>`
+turned into `>=` for lines and for characters) and a socket with no size limit.
+Taking the controller-only check out of `update-index`, `update-live-text`,
+`set-intermission` or the converter's buttons fails the matching check, as do a
+socket gate that lets a controller in without a login and one that lets an
+unknown kind in. Taking the "no data" check out of `update-index`,
+`update-live-text` or `set-intermission` fails the check for that event.
 
 ## What these tests do NOT cover
 
-`test-parser.js` tests the parser in isolation. Two areas need separate
-attention:
+`test-parser.js` tests the parser in isolation, and `test-readers.js` tests
+what an audience device can do to the server. The server does these things
+too, but neither harness exercises them:
 
-### 1. Server-side input validation
-
-`server.js`'s `load-script` handler checks only that `lines` is an array:
-
-```js
-if (!Array.isArray(data.lines)) return;
-```
-
-There's no limit on how many lines, how long each one is, or whether the
-elements are even strings. A script file can't exploit this directly —
-the controller builds the array with `.split('\n')`, so every element is
-always a string — but it's an unvalidated boundary. A caption script of a
-million lines would be accepted and held in memory, and broadcast to every
-connected controller.
-
-Worth considering: a line-count cap, a per-line length cap, and a
-`typeof line === 'string'` filter.
-
-### 2. Socket payload size
-
-`socketIo(server)` runs with default options, which means
-`maxHttpBufferSize` is 1 MB. A script larger than that is rejected at the
-transport layer and the connection closes — so a big script fails, but it
-fails as a mysterious disconnect rather than a clear "that file is too
-large" message. Worth setting explicitly and handling.
+- **Other odd data from a logged-in controller.** The events that move the
+  show are tried with no data, and `load-script` with every kind of bad script;
+  nothing else odd is tried.
+- **The rest of the server.** The harnesses start the server over plain http.
+  HTTPS and the certificate it makes, OSC, the Scripts-folder routes the editor
+  uses, and the backup download are not exercised by either.
 
 ## Manual browser checks
 

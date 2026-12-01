@@ -1,3 +1,104 @@
+# WordLight 0.9.7: reader IDs are plain ASCII, the CSV log can't carry a formula, and an empty message can't stop the server (2026-11-02)
+
+Built on the GitHub copy at commit 696b33f (0.9.6).
+
+## Files (same folders as the repo)
+
+| File | Goes to | New or changed |
+|---|---|---|
+| `server.js` | project root | changed: reader IDs are cut down to printable ASCII; the CSV log marks a cell that a spreadsheet would read as a formula; three events from the controller ignore a message with no data instead of stopping the server (about 40 lines) |
+| `security-test/test-readers.js` | security-test/ | changed: checks for all of that, for refusing a bad script, and for who may move the show |
+| `security-test/README.md` | security-test/ | changed: the new checks are described, and "What these tests do NOT cover" is brought up to date (it still described problems fixed in October) |
+| `package.json`, `package-lock.json` | project root | changed: version 0.9.7 |
+| `README.md`, `CHANGES.md` | project root | changed |
+
+No new npm packages. Update with setup.sh's menu 10; nothing else to run.
+
+## What changed
+
+**A reader ID could run a formula in the spreadsheet that opens the log.**
+The session log (the CSV download on the logging page) lists the ID of every
+reader. The IDs come from the readers themselves, and a spreadsheet reads a
+cell that starts with `=`, `+`, `-` or `@` as a formula: the classic way to run
+something on the computer of whoever opens the file. Anyone on the venue
+network could connect with an ID like that and wait for the operator to open
+the log.
+
+- A cell like that now gets a `'` in front, which a spreadsheet takes to mean
+  "this is text" and doesn't show. The same goes for a cell that starts with a
+  tab, a carriage return, or white space and then the sign.
+- A cell with a `"` in it is put in quotes with each `"` doubled, as CSV
+  requires. Without that, an ID that starts with `"=` would be read as a
+  quoted cell, and what is inside quotes is read as a formula again once the
+  quotes are taken off.
+- Commas are still dropped, so a name can't add a column.
+
+**Reader IDs are plain ASCII.** An ID is cut down to printable ASCII: letters,
+digits, spaces and the usual punctuation. A real ID needs nothing more (it is a
+prefix plus a UUID, or a prefix plus a device name typed in the iOS or Android
+app, and the apps now accept only ASCII there). Everything else is dropped:
+the control characters that 0.9.6 already removed, and also the Unicode line
+and paragraph separators (a program that reads the log may split on those),
+characters that flip the direction of text, zero-width characters, accents and
+emoji. A device that already has an accent or an emoji in its name keeps
+working; the log shows its name without them.
+
+**A controller's empty message could stop the server.** The three events that
+move the show (`update-index`, `update-live-text` and `set-intermission`) each
+read a field of what they are sent. With no data in the message (nothing at
+all, or `null`) there is no field to read, and the server threw an error,
+which stops it. The controller page never sends such a message, so only a
+program holding the admin login could, but the script and the line on show live
+in the server's memory only, so a restart would have lost both. Each of the
+three now ignores a message with no data. The check that the message came from
+a controller still comes first, so a reader's message is dropped before
+anything else is looked at.
+
+## Tests
+
+`security-test/test-readers.js` has 33 more checks, 69 in all (65 with
+`--quick`):
+
+- 9 for this version's changes: IDs that start with `=`, `+`, `-` or `@` (also
+  with a space or a `"` first, and a command-style one) are still sent their
+  captions, are still readable in the log, and are read by a spreadsheet as
+  text; a name with accents, an emoji and Japanese keeps only its ASCII
+  characters; and so does an ID with line separators, text-direction marks and
+  an emoji in it; and a logged-in controller that sends `update-index`,
+  `update-live-text` or `set-intermission` with no data is ignored and the
+  server keeps running (each event goes to a server of its own, so one that
+  stopped the server couldn't end the run for the checks after it).
+- 24 for things the server already did and nothing checked. A script that
+  should be refused (20,001 lines, a line of 5,001 characters, an entry that
+  isn't text, something that isn't a list, one sent from a reader's socket,
+  one over the socket's 10 MB limit) is refused and replaces nothing; exactly
+  20,000 lines and a line of exactly 5,000 characters are accepted. A
+  controller socket with no login, with the editor login, or of a kind that
+  doesn't exist is refused. A reader that sends `update-index`,
+  `update-live-text`, `set-intermission` or the converter's pause and resume
+  changes nothing.
+
+The ID and CSV checks were written first: on the 0.9.6 `server.js` 6 of the 38
+then failed (non-ASCII reached the log, and all 8 test IDs would have run as
+formulas). The no-data checks were written first too: with the 0.9.6 code a
+controller's `update-index` with no data stopped the server. With the fixes all
+of them pass.
+
+Then the test was checked the other way round. 26 copies of the server were made,
+each with one thing taken out (the cut to ASCII, the CSV quotes, the `'`, the
+white-space case, `csvCell()`, the cut in an ID's length, the limit on
+remembered IDs, the copy of the ID string, the login on `/api/state`, each of the
+checks in `load-script`, the socket size limit, the two edges, the
+controller-only check of each event, the two parts of the socket gate, and the
+no-data check of each of the three events), and every one was caught by the check
+meant for it. The 24 checks for things the server already did pass on the 0.9.5
+and 0.9.6 `server.js`; there the three no-data checks fail next to the older
+failures (16 of 64 and 9 of 69), because the same crash was in both.
+
+`node --check` is clean for every server file, the server starts and says
+0.9.7, and `security-test/test-parser.js` still finds nothing. Not yet run on
+the test VM or the production Pi.
+
 # WordLight 0.9.6: the whole script is no longer public; reader IDs are cleaned and capped (2026-11-01)
 
 Built on the GitHub copy at commit 0867260 (0.9.5).

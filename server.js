@@ -77,7 +77,7 @@ const http         = require('http');
 const https        = require('https');
 const net          = require('net');
 const fs           = require('fs');
-const { execSync } = require('child_process');
+const { execSync, execFile } = require('child_process');
 const socketIo     = require('socket.io');
 const session      = require('cookie-session');
 const cookieParser = require('cookie-parser');
@@ -141,30 +141,73 @@ let serverInterfaces = {};
 // different venue's WiFi (a different IP) "just works" on the next start,
 // with no manual step to remember. A small metadata file next to the
 // certificate tracks which IPs it was last generated for.
+//
+// iPhones (Safari AND Chrome, which must use Apple's checks there) refuse
+// any TLS certificate, self-signed or not, that is valid for more than 825
+// days or lacks the "server authentication" extended key usage: Chrome
+// shows NET::ERR_CERT_VALIDITY_TOO_LONG. (Publicly trusted certificates
+// are held to 398 days.) So the certificate lasts CERT_DAYS, and it is
+// made again on start, and checked once a day while running, when it has
+// CERT_RENEW_DAYS or fewer left, or breaks one of those rules (as the
+// 10-year ones from WordLight 0.9.7 and older do). A renewed certificate
+// shows each phone the "not private" warning once more.
+// Rules: https://support.apple.com/103769
 const CERT_DIR       = path.join(__dirname, 'certs');
 const CERT_FILE      = path.join(CERT_DIR, 'cert.pem');
 const KEY_FILE       = path.join(CERT_DIR, 'key.pem');
 const CERT_META_FILE = path.join(CERT_DIR, 'cert-meta.json');
+const CERT_DAYS       = 365;   // under Apple's 825-day limit (and the 398 days for public ones)
+const CERT_MAX_DAYS   = 825;   // a longer-lived certificate is made again
+const CERT_RENEW_DAYS = 30;    // made again when this many days or fewer are left
+const EKU_SERVER_AUTH = '1.3.6.1.5.5.7.3.1';   // "TLS Web Server Authentication"
+const DAY_MS          = 24 * 60 * 60 * 1000;
 
-function generateOrRefreshCert() {
+// Why the certificate has to be made again, or '' if it can stay.
+function certRenewReason(coverageNeeded) {
+  if (!fs.existsSync(CERT_FILE) || !fs.existsSync(KEY_FILE) || !fs.existsSync(CERT_META_FILE)) {
+    return 'there is none yet';
+  }
+  let covered;
+  try {
+    covered = new Set(JSON.parse(fs.readFileSync(CERT_META_FILE, 'utf8')).ips || []);
+  } catch (e) {
+    return 'its notes file is unreadable';   // regenerate to be safe
+  }
+  const missing = coverageNeeded.filter(ip => !covered.has(ip));
+  if (missing.length) return 'it does not cover ' + missing.join(', ');
+
+  let x509;
+  try {
+    x509 = new crypto.X509Certificate(fs.readFileSync(CERT_FILE));
+  } catch (e) {
+    return 'it is unreadable';
+  }
+  const from = Date.parse(x509.validFrom);
+  const to   = Date.parse(x509.validTo);
+  if (!(to > from)) return 'its dates are unreadable';
+  const lifeDays = Math.round((to - from) / DAY_MS);
+  if (lifeDays > CERT_MAX_DAYS) return `it is valid for ${lifeDays} days, more than iPhones accept`;
+  if (!(x509.keyUsage || []).includes(EKU_SERVER_AUTH)) {
+    return 'it lacks the "server authentication" use iPhones require';
+  }
+  const daysLeft = (to - Date.now()) / DAY_MS;
+  if (daysLeft <= 0) return 'it has expired';
+  if (daysLeft <= CERT_RENEW_DAYS) return `it expires in ${Math.ceil(daysLeft)} days`;
+  return '';
+}
+
+// Makes the certificate if it's missing or has to be renewed. Returns true
+// when it made a new one. quiet: say nothing when the old one stays.
+function generateOrRefreshCert(quiet = false) {
   const coverageNeeded = [...new Set([...serverIPs, '127.0.0.1'])];
 
-  let needsRegen = true;
-  if (fs.existsSync(CERT_FILE) && fs.existsSync(KEY_FILE) && fs.existsSync(CERT_META_FILE)) {
-    try {
-      const meta = JSON.parse(fs.readFileSync(CERT_META_FILE, 'utf8'));
-      const covered = new Set(meta.ips || []);
-      needsRegen = !coverageNeeded.every(ip => covered.has(ip));
-    } catch (e) {
-      needsRegen = true;   // metadata unreadable/corrupt — regenerate to be safe
-    }
+  const reason = certRenewReason(coverageNeeded);
+  if (!reason) {
+    if (!quiet) console.log('   HTTPS:    using existing certificate (covers current IP addresses)');
+    return false;
   }
 
-  if (!needsRegen) {
-    console.log('   HTTPS:    using existing certificate (covers current IP addresses)');
-    return;
-  }
-
+  console.log(`   HTTPS:    making a new certificate (${reason})`);
   console.log('   HTTPS:    generating self-signed certificate for: ' + coverageNeeded.join(', '));
   fs.mkdirSync(CERT_DIR, { recursive: true });
 
@@ -181,9 +224,10 @@ function generateOrRefreshCert() {
     'openssl req -x509 -newkey rsa:2048',
     `-keyout "${KEY_FILE}"`,
     `-out "${CERT_FILE}"`,
-    '-days 3650 -nodes',                 // 10 years — no external CA lifetime limits apply to a self-signed cert
+    `-days ${CERT_DAYS} -nodes`,         // see CERT_DAYS: iPhones refuse a longer-lived one
     '-subj "/CN=WordLight"',
     `-addext "subjectAltName=${sanEntries}"`,
+    '-addext "extendedKeyUsage=serverAuth"',   // iPhones require it
   ].join(' ');
 
   execSync(opensslCmd, { stdio: 'pipe' });
@@ -192,7 +236,36 @@ function generateOrRefreshCert() {
     ips:         coverageNeeded,
     generatedAt: new Date().toISOString(),
   }, null, 2));
-  console.log('   HTTPS:    certificate generated successfully');
+  console.log(`   HTTPS:    certificate generated successfully (valid for ${CERT_DAYS} days)`);
+  restartConverterForNewCert();
+  return true;
+}
+
+// The Script Converter, when setup.sh installed it on this computer, serves
+// its page with this same certificate (its --cert and --key), and reads it
+// only when it starts. So after a new certificate, restart it through pm2.
+// Without a converter installed there is nothing to restart, and that's fine.
+function restartConverterForNewCert() {
+  execFile('pm2', ['restart', 'script-converter'], { timeout: 60 * 1000 }, (err) => {
+    if (!err) {
+      console.log('   HTTPS:    restarted the Script Converter so it uses the new certificate');
+    }
+  });
+}
+
+// Every server that answers https, so a renewed certificate reaches them all
+const tlsServers = [];
+
+// Checked once a day while running: a Pi can stay up for months
+function renewCertIfDue() {
+  try {
+    if (!generateOrRefreshCert(true)) return;
+    const context = { key: fs.readFileSync(KEY_FILE), cert: fs.readFileSync(CERT_FILE) };
+    for (const tlsServer of tlsServers) tlsServer.setSecureContext(context);
+    console.log('   HTTPS:    now using the new certificate; connected phones are not interrupted');
+  } catch (err) {
+    console.error('⚠️  Could not renew the HTTPS certificate:', err.message);
+  }
 }
 
 // ── Create the server — HTTPS if enabled and possible, plain HTTP otherwise ──
@@ -223,6 +296,8 @@ if (usingHttps) {
     key:  fs.readFileSync(KEY_FILE),
     cert: fs.readFileSync(CERT_FILE),
   }, app);
+  tlsServers.push(server);
+  setInterval(renewCertIfDue, DAY_MS).unref();
 } else {
   server = http.createServer(app);
 }
@@ -655,8 +730,9 @@ function getReaderBreakdown() {
 // line break in it could forge a row in the CSV log. security-test/
 // test-readers.js checks all of this.
 //
-// Real IDs are a prefix plus a UUID (41 characters), or a prefix plus the
-// device name the iOS and Android apps allow (up to 40 characters).
+// Real IDs are a prefix plus a UUID (41 characters), or a prefix plus a device
+// name typed in the iOS or Android app (up to 40 characters, and the apps only
+// accept printable ASCII for it).
 const MAX_READER_ID_LENGTH  = 64;
 // More distinct IDs than this can't be an audience, so past it new IDs are no
 // longer remembered (they still get captions and still count as sessions). The
@@ -664,12 +740,16 @@ const MAX_READER_ID_LENGTH  = 64;
 const MAX_UNIQUE_READER_IDS = 500000;
 let   readerCapWarned       = false;
 
-// The ID as a safe string, or null when there is no usable one. Control
-// characters are dropped (they would break the CSV log), the length is capped,
-// and anything that isn't a string (no ID sent) counts as no ID.
+// The ID as a safe string, or null when there is no usable one. Only printable
+// ASCII is kept: a real ID is a prefix plus a UUID or a short device name and
+// needs nothing more, and dropping the rest (control characters, line and
+// paragraph separators, characters that flip the direction of text, zero-width
+// characters, emoji) means an ID can't change how the CSV log, or a program
+// that reads it, behaves. The length is capped, and anything that isn't a
+// string (no ID sent) counts as no ID.
 function cleanReaderId(raw) {
   if (typeof raw !== 'string') return null;
-  const id = raw.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, MAX_READER_ID_LENGTH);
+  const id = raw.replace(/[^\x20-\x7e]/g, '').slice(0, MAX_READER_ID_LENGTH);
   if (id.length === 0) return null;
   // Copy it into a string of its own. In V8, cutting a long string short gives a
   // "slice" that keeps the WHOLE original alive, so without this copy every
@@ -846,6 +926,28 @@ app.get('/api/log', requireAuth, (req, res) => {
   });
 });
 
+// A reader ID as one cell of the CSV log.
+//
+// The IDs come from the readers themselves, and the log is opened in a
+// spreadsheet, which reads a cell that starts with = + - or @ as a FORMULA (the
+// classic way to run something on the computer of whoever opens the file). So
+// such a cell gets a ' in front, which a spreadsheet takes to mean "this is
+// text" and doesn't show. The same goes for a tab or carriage return at the
+// start, and for white space before the sign, which some programs skip.
+// (cleanReaderId has already cut IDs down to printable ASCII; this doesn't rely
+// on it.)
+//
+// Commas are dropped, as they would add a column. A cell with a " in it is put
+// in quotes with each " doubled, as CSV requires: unquoted, a leading " would
+// start a quoted cell, and what is inside a quoted cell is read as a formula
+// again once the spreadsheet has taken the quotes off.
+function csvCell(text) {
+  let cell = String(text).replace(/,/g, '');
+  if (/^(\s*[=+\-@]|[\t\r])/.test(cell)) cell = "'" + cell;
+  if (cell.includes('"')) cell = '"' + cell.replace(/"/g, '""') + '"';
+  return cell;
+}
+
 app.get('/api/log/export', requireAuth, (req, res) => {
   const lines = [
     '# WordLight Session Log',
@@ -856,7 +958,7 @@ app.get('/api/log/export', requireAuth, (req, res) => {
     'Timestamp,Reader ID'
   ];
   for (const entry of sessionLog) {
-    lines.push(entry.ts.replace(/,/g, '') + ',' + entry.readerId.replace(/,/g, ''));
+    lines.push(entry.ts.replace(/,/g, '') + ',' + csvCell(entry.readerId));
   }
   const filename = 'caption-log-' + new Date().toISOString().slice(0, 10) + '.csv';
   res.setHeader('Content-Type', 'text/csv');
@@ -1227,9 +1329,15 @@ io.on('connection', (socket) => {
     reply({ ok: true, lines: data.lines.length });
   });
 
+  // The three events below read a field of what they are sent. The controller
+  // check comes first (an event from a reader is dropped before anything else is
+  // looked at), then one for no data at all: an event with nothing in it, or with
+  // null, has no field to read, and reading one throws. An uncaught throw stops
+  // the server, and the script and the line on show live in its memory only.
   // -- update-index: controller sends only the new index on each navigation ---
   socket.on('update-index', (data) => {
     if (clientType !== 'controller') return;
+    if (!data) return;
     if (typeof data.currentIndex !== 'number') return;
     const idx = data.currentIndex;
     if (idx < 0 || idx >= captionState.lines.length) return;
@@ -1244,6 +1352,7 @@ io.on('connection', (socket) => {
   // -- update-live-text --------------------------------------------------------
   socket.on('update-live-text', (data) => {
     if (clientType !== 'controller') return;
+    if (!data) return;
     const text = typeof data.liveText === 'string' ? data.liveText : '';
     captionState = { ...captionState, liveText: text };
     io.to('readers').emit('state-update', readerPayload(captionState));
@@ -1254,6 +1363,7 @@ io.on('connection', (socket) => {
   // -- set-intermission --------------------------------------------------------
   socket.on('set-intermission', (data) => {
     if (clientType !== 'controller') return;
+    if (!data) return;
     captionState = { ...captionState, intermission: !!data.intermission };
     io.to('readers').emit('state-update', readerPayload(captionState));
     socket.to('controllers').emit('state-update', { intermission: captionState.intermission });
@@ -1361,6 +1471,7 @@ if (usingHttps) {
     key:  fs.readFileSync(KEY_FILE),
     cert: fs.readFileSync(CERT_FILE),
   }, redirectApp);
+  tlsServers.push(tlsRedirect);
   tlsRedirect.on('tlsClientError', () => { /* a client that gave up mid-handshake */ });
 
   const TLS_HANDSHAKE = 0x16;

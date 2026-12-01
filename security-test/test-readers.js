@@ -15,9 +15,11 @@
  *                            copied (a cut-down string can keep the whole
  *                            original alive in memory), and no more than
  *                            MAX_UNIQUE_READER_IDS of them are remembered
- *   - forge a log row        control characters are removed from IDs, so an ID
- *                            with a line break can't start a new row in the
- *                            CSV session log
+ *   - forge a log row        IDs are cut down to printable ASCII, so an ID with
+ *                            a line break can't start a new row in the CSV
+ *                            session log, and a cell that a spreadsheet would
+ *                            read as a formula (it starts with = + - or @) is
+ *                            marked as text
  *
  * and that ordinary readers (every kind of ID, renamed devices, no ID at all)
  * are still counted, and still sent their captions.
@@ -71,6 +73,12 @@ function limit(name) {
 }
 const MAX_ID_LENGTH = limit('MAX_READER_ID_LENGTH');
 const MAX_IDS       = limit('MAX_UNIQUE_READER_IDS');
+const MAX_LINES     = limit('MAX_SCRIPT_LINES');
+const MAX_LINE      = limit('MAX_LINE_LENGTH');
+// The socket's own size limit in bytes. The server sets it to 10 * 1024 * 1024;
+// socket.io's default, which is what an unset limit means, is 1 MB.
+const BUFFER_BYTES  = ((SRC.match(/maxHttpBufferSize:\s*([\d\s*]+\d)/) || [])[1] || '1048576')
+                        .split('*').reduce((bytes, part) => bytes * parseInt(part, 10), 1);
 const prefixList    = (SRC.match(/READER_PREFIXES\s*=\s*\[([^\]]*)\]/) || [])[1] || '';
 const PREFIXES      = (prefixList.match(/'[^']+'/g) || []).map(s => s.slice(1, -1));
 if (PREFIXES.length === 0) {
@@ -259,6 +267,53 @@ function loadScript(srv, cookie, lines, currentIndex) {
   });
 }
 
+// Connects as the given kind of socket (with a login cookie, if any), sends one
+// event, and resolves with what happened: { connected, refused, ack, closed }.
+//   refused  the server's reason, when it turned the connection away
+//   ack      the server's answer to the event
+//   closed   the server closed the connection before the test was done with it
+// `data` can be anything, including what a real client never sends; undefined
+// sends the event with no argument at all. With ack = false the event goes out without asking for an answer (the handlers for
+// update-index and the like don't give one) and the function waits `wait` ms for
+// the server to act on it. With no `event` it only connects.
+function sendEvent(srv, { type, cookie, event, data, ack = true, wait = 1500 }) {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/socket.io/?EIO=4&transport=websocket&type=${type}`,
+                             { headers: cookie ? { Cookie: cookie } : {}, perMessageDeflate: false });
+    const result = { connected: false, refused: null, ack: undefined, closed: false };
+    let done = false, sent = false;
+    const timer = setTimeout(() => finish(), 10000);
+    function finish() {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { ws.close(); } catch { /* already closed */ }
+      resolve(result);
+    }
+    ws.on('message', (raw) => {
+      const text = raw.toString();
+      if (text[0] === '0') ws.send('40');
+      else if (text === '2') ws.send('3');
+      else if (text.startsWith('44')) {
+        try { result.refused = JSON.parse(text.slice(2)).message; } catch { result.refused = text; }
+        finish();
+      } else if (text.startsWith('40') && !sent) {
+        sent = true;
+        result.connected = true;
+        if (!event) return finish();
+        ws.send((ack ? '421' : '42') + JSON.stringify(data === undefined ? [event] : [event, data]));
+        if (!ack) setTimeout(finish, wait);
+      } else if (text.startsWith('431')) {
+        result.ack = JSON.parse(text.slice(3))[0];
+        finish();
+      }
+    });
+    ws.on('unexpected-response', (req, res) => { result.refused = 'HTTP ' + res.statusCode; finish(); });
+    ws.on('close', () => { if (!done) result.closed = true; finish(); });
+    ws.on('error', () => finish());
+  });
+}
+
 // ── Checks ────────────────────────────────────────────────────────────────
 let checks = 0, failed = 0;
 
@@ -318,6 +373,108 @@ async function main() {
   check(!!payload && !('lines' in payload) && !sent.includes(MARK),
         'and only the few lines it shows, not the script', `${sent.length} bytes`);
 
+  // ── 1b. A bad script is refused ─────────────────────────────────────────
+  // What the load-script handler checks, tried from outside: every way a script
+  // can be wrong, then the edges of what is allowed. The messages the server
+  // answers with hold numbers only, so they are shown. `watcher` is a reader
+  // that counts every update the server pushes to the readers.
+  section('A script that should be refused (sent as the controller)');
+  check(MAX_LINES !== null && MAX_LINE !== null, 'server.js sets limits on a script (MAX_SCRIPT_LINES, MAX_LINE_LENGTH)');
+  const maxLines = MAX_LINES || 20000, maxLine = MAX_LINE || 5000;
+  const watcher  = await joinReader(srv, '', { keepOpen: true });
+  let pushes = 0;
+  watcher.ws.on('message', (data) => { if (data.toString().startsWith('42["state-update"')) pushes++; });
+  const asController = { type: 'controller', cookie: admin };
+  const sendScript   = (from, data) => sendEvent(srv, { ...from, event: 'load-script', data });
+  const refusedWith  = (r, pattern) => !!r.ack && r.ack.ok === false && typeof r.ack.error === 'string' &&
+                                       (!pattern || pattern.test(r.ack.error));
+  const outcome      = (r) => r.ack ? (r.ack.error || `accepted, ${r.ack.lines} lines`) : (r.closed ? 'connection closed' : 'no answer');
+
+  const tooMany = await sendScript(asController, { lines: Array(maxLines + 1).fill('x'), currentIndex: 0 });
+  check(refusedWith(tooMany), `${(maxLines + 1).toLocaleString()} lines is refused, with a message`, outcome(tooMany));
+  const tooLong = await sendScript(asController, { lines: ['ok', 'x'.repeat(maxLine + 1), 'ok'], currentIndex: 0 });
+  check(refusedWith(tooLong, /Line 2\b/), `a line of ${(maxLine + 1).toLocaleString()} characters is refused, and the message names it`, outcome(tooLong));
+  const notText = [5, null, {}, ['a'], true];
+  let notTextRefused = 0;
+  for (const entry of notText) {
+    if (refusedWith(await sendScript(asController, { lines: ['ok', entry, 'ok'], currentIndex: 0 }), /Line 2\b/)) notTextRefused++;
+  }
+  check(notTextRefused === notText.length, 'an entry that is not text (a number, null, an object, a list, true) is refused',
+        `${notTextRefused} of ${notText.length}`);
+  const malformed = [null, {}, { lines: 'abc' }, { lines: { length: 3 } }, 'abc', 42];
+  let malformedRefused = 0;
+  for (const data of malformed) if (refusedWith(await sendScript(asController, data))) malformedRefused++;
+  check(malformedRefused === malformed.length, 'something that is not a list of lines is refused',
+        `${malformedRefused} of ${malformed.length}`);
+  const fromReader = await sendScript({ type: 'reader' }, { lines: ['x'], currentIndex: 0 });
+  check(refusedWith(fromReader), "a script sent from a reader's socket is refused", outcome(fromReader));
+  // Valid by every rule above, and still too big for the socket itself.
+  const longLine = 'x'.repeat(maxLine - 10);
+  const tooBig   = await sendScript(asController, { lines: Array(Math.ceil((BUFFER_BYTES + MB) / longLine.length)).fill(longLine), currentIndex: 0 });
+  check(!(tooBig.ack && tooBig.ack.ok === true), `a script over the socket's size limit (${Math.round(BUFFER_BYTES / MB)} MB) is not accepted`,
+        tooBig.ack ? outcome(tooBig) : 'the server closed the connection');
+  const kept = json(await request(srv, '/api/state', { cookie: admin })) || {};
+  check(Array.isArray(kept.lines) && kept.lines.length === LINES && typeof kept.lines[300] === 'string' &&
+        kept.lines[300].includes(MARK) && kept.currentIndex === CURRENT,
+        'none of them replaced the script on show');
+  check(pushes === 0, 'and the readers were sent nothing', `${pushes} updates`);
+  // The edges: exactly the limit is fine.
+  const atLines = await sendScript(asController, { lines: Array(maxLines).fill('x'), currentIndex: 0 });
+  check(!!atLines.ack && atLines.ack.ok === true && atLines.ack.lines === maxLines,
+        `exactly ${maxLines.toLocaleString()} lines is accepted`, outcome(atLines));
+  const atLine = await sendScript(asController, { lines: ['x'.repeat(maxLine)], currentIndex: 0 });
+  check(!!atLine.ack && atLine.ack.ok === true, `a line of exactly ${maxLine.toLocaleString()} characters is accepted`, outcome(atLine));
+  await loadScript(srv, admin, lines, CURRENT);                      // the test script goes back
+  if (!check(srv.alive(), 'the server is still running')) return;
+
+  // ── 1c. Who may be a controller, and who may move the show ──────────────
+  // A socket says what kind it is in its address. Only the admin login may be a
+  // controller (or the logging page), and the events that move the show do
+  // nothing when a reader sends them. The last check is the control: the same
+  // event from the real controller does move the line, so the others could have
+  // noticed if it had.
+  section('Sockets: who may be a controller, and who may move the show');
+  const gate = [
+    ['a controller socket with no login',         { type: 'controller' }],
+    ['a controller socket with the editor login', { type: 'controller', cookie: editor }],
+    ['a logging socket with no login',            { type: 'logging' }],
+    ['a socket of a kind that does not exist',    { type: 'projector' }],
+  ];
+  for (const [what, who] of gate) {
+    const r = await sendEvent(srv, who);
+    check(!r.connected && !!r.refused, `${what} is refused`, r.refused || 'it connected');
+  }
+  check((await sendEvent(srv, asController)).connected, 'a controller socket with the admin login is let in');
+
+  pushes = 0;
+  const attempts = [
+    ['update-index',     { currentIndex: CURRENT + 90 }],
+    ['update-live-text', { liveText: 'a reader typed this' }],
+    ['set-intermission', { intermission: true }],
+  ];
+  for (const [event, data] of attempts) {
+    for (const sent of [data, null]) await sendEvent(srv, { type: 'reader', event, data: sent, ack: false, wait: 300 });
+  }
+  const unmoved = json(await request(srv, '/api/state', { cookie: admin })) || {};
+  check(unmoved.currentIndex === CURRENT, 'a reader cannot move the line on show', `line ${unmoved.currentIndex}`);
+  check(unmoved.liveText === '', 'a reader cannot put up live text');
+  check(unmoved.intermission === false, 'a reader cannot start the intermission');
+  check(pushes === 0, 'and the other readers were sent nothing', `${pushes} updates`);
+  const paused  = await sendEvent(srv, { type: 'reader', event: 'converter-pause',  data: null });
+  const resumed = await sendEvent(srv, { type: 'reader', event: 'converter-resume', data: null });
+  // (With no converter set up the server would say no anyway, for a different
+  // reason, so the answer has to be the one for "you are not the controller".)
+  check(refusedWith(paused, /Only the controller/) && refusedWith(resumed, /Only the controller/),
+        'a reader cannot pause or resume the Script Converter',
+        `${outcome(paused)} / ${outcome(resumed)}`);
+  if (!check(srv.alive(), 'the server is still running, whatever they were sent')) return;
+  await sendEvent(srv, { ...asController, event: 'update-index', data: { currentIndex: CURRENT + 1 }, ack: false, wait: 400 });
+  const moved = json(await request(srv, '/api/state', { cookie: admin })) || {};
+  check(moved.currentIndex === CURRENT + 1 && pushes > 0, 'the same event from the controller does move the line, and the readers are told',
+        `line ${moved.currentIndex}, ${pushes} updates`);
+  await sendEvent(srv, { ...asController, event: 'update-index', data: { currentIndex: CURRENT }, ack: false, wait: 400 });
+  watcher.ws.close();
+
   // ── 2. Ordinary readers ─────────────────────────────────────────────────
   section('Readers with ordinary IDs');
   await reset();
@@ -335,12 +492,17 @@ async function main() {
   check(conn.readers === ids.length - backstage, 'and the audience count leaves them out', `${conn.readers} of ${ids.length - backstage}`);
   closeAll();
 
-  const names = ['iOSR-Front Desk iPad & more', 'iOSR-Café ☕ 日本', 'ANDR-Pixel 7 (Lobby)'];
-  for (const name of names) await join(name);
+  // Renamed devices. The apps let the user type a name after the prefix, limited
+  // to printable ASCII there; the server drops anything else, so a name with
+  // accents, an emoji or Japanese is left with its ASCII part.
+  const names   = ['iOSR-Front Desk iPad & more', 'ANDR-Pixel 7 (Lobby)', 'iOSR-Stage Left #2'];
+  const foreign = 'iOSR-Café ☕ 日本';
+  for (const name of [...names, foreign]) await join(name);
+  const named   = names.length + 1;
   const renamed = await log();
-  check(renamed && renamed.uniqueReaders === ids.length + names.length,
-        'renamed devices (spaces, &, accents, an emoji, Japanese) are counted',
-        renamed ? `${renamed.uniqueReaders} of ${ids.length + names.length}` : 'no answer');
+  check(renamed && renamed.uniqueReaders === ids.length + named,
+        'renamed devices (spaces, &, #, brackets, even with non-ASCII letters) are counted',
+        renamed ? `${renamed.uniqueReaders} of ${ids.length + named}` : 'no answer');
 
   // ── 3. IDs that are not text ────────────────────────────────────────────
   section('Readers with no usable ID');
@@ -364,6 +526,23 @@ async function main() {
   const long    = 'ANDR-long-' + 'x'.repeat(10000);
   check(!!(await join(hostile)).state, 'a line break and other control characters in an ID: still sent its captions');
   check(!!(await join(long)).state,    'an ID of 10,000 characters: still sent its captions');
+  // Anything outside printable ASCII is dropped from an ID: control characters,
+  // Unicode line and paragraph separators, characters that flip the direction of
+  // text, zero-width characters and emoji. (Built from code points, so that this
+  // file stays plain ASCII.)
+  const junk        = String.fromCodePoint(0x85, 0x2028, 0x2029, 0x202e, 0x200b, 0x1f600);
+  const unicodeJunk = 'ANDR-uni' + junk + 'end';
+  check(!!(await join(unicodeJunk)).state,
+        'line separators, text-direction marks and an emoji in an ID: still sent its captions');
+  // A spreadsheet reads a cell that starts with = + - or @ as a FORMULA, and the
+  // log is opened in a spreadsheet. Also tried: a space first, a " first (a
+  // quoted cell is unquoted before it is read), and the classic command one.
+  const formulas = ['=1+1', '+1+1', '-2+3', '@SUM(1+1)', ' =1+1', '"=1+1"',
+                    '=HYPERLINK("http://example.invalid/","x")', "=cmd|' /C calc'!A0"];
+  let answered = 0;
+  for (const id of formulas) if ((await join(id)).state) answered++;
+  check(answered === formulas.length, 'IDs that start with =, +, - or @: still sent their captions',
+        `${answered} of ${formulas.length}`);
   // The ID twice: socket.io keeps the last one (some versions made it a list,
   // which is not text), so all that can be asked is that it counts at most once.
   const beforeTwice = await log();
@@ -381,19 +560,42 @@ async function main() {
   check(csv.status === 200, 'can be downloaded', `HTTP ${csv.status}`);
   const all     = csv.text.split('\r\n');
   const rows    = all.slice(all.indexOf('Timestamp,Reader ID') + 1);
-  const shape   = /^\d{4}-\d\d-\d\dT[\d:.]+Z,[^\u0000-\u001f\u007f]+$/;
-  check(csv.status === 200 && readers >= ids.length + names.length + 2 &&
+  const shape   = /^\d{4}-\d\d-\d\dT[\d:.]+Z,[\x20-\x7e]+$/;
+  check(csv.status === 200 && readers >= ids.length + named + 2 &&
         rows.length === readers && rows.every(r => shape.test(r)),
-        'every row is a timestamp and one line of printable text, one row to a reader',
+        'every row is a timestamp and one line of printable ASCII, one row to a reader',
         `${rows.length} rows for ${readers} readers`);
-  check(csv.status === 200 && !/[\u0000-\u001f\u007f]/.test(csv.text.replace(/\r\n/g, '')),
-        'no control character reached the log, only the line breaks between rows');
+  check(csv.status === 200 && !/[^\x20-\x7e]/.test(csv.text.replace(/\r\n/g, '')),
+        'only printable ASCII reached the log, besides the line breaks between rows');
+
+  // What a spreadsheet makes of a cell: the quotes taken off, each "" read as ".
+  const cellOf = (row) => {
+    let cell = row.slice(row.indexOf(',') + 1);
+    if (cell.length > 1 && cell.startsWith('"') && cell.endsWith('"')) cell = cell.slice(1, -1).replace(/""/g, '"');
+    return cell;
+  };
+  const isFormula = (cell) => /^(\s*[=+\-@]|[\t\r])/.test(cell);
+  // The ID with its commas gone (the log drops them), and a leading ' allowed:
+  // that is how a cell is marked as text.
+  const cells = formulas.map(id => rows.map(cellOf).find(c => c.replace(/^'/, '') === id.replace(/,/g, '')));
+  check(csv.status === 200 && cells.every(c => c !== undefined),
+        'IDs that start with =, +, - or @ are still there to read in the log',
+        `${cells.filter(c => c !== undefined).length} of ${formulas.length}`);
+  const live = cells.filter(c => c === undefined || isFormula(c)).length;
+  check(csv.status === 200 && live === 0,
+        'and a spreadsheet reads each of them as text, never as a formula',
+        `${live} of ${formulas.length} would run as a formula`);
   const stored = (rows.find(r => r.includes(',ANDR-long-')) || ',').split(',')[1];
   const wanted = MAX_ID_LENGTH === null ? 64 : MAX_ID_LENGTH;
   check(MAX_ID_LENGTH !== null && stored.length > 0 && stored.length <= wanted,
         `an ID of 10,000 characters is kept to ${wanted} at most`, `${stored.length} characters kept`);
   check(names.every(n => rows.some(r => r.endsWith(',' + n))),
         'renamed devices are written out intact');
+  const cellsOut = rows.map(cellOf);
+  check(cellsOut.includes(foreign.replace(/[^\x20-\x7e]/g, '')),
+        'a name with accents, an emoji and Japanese keeps only its ASCII characters');
+  check(cellsOut.includes('ANDR-uniend'),
+        'so does an ID with line separators, text-direction marks and an emoji in it');
   closeAll();
 
   // ── 6. Memory ───────────────────────────────────────────────────────────
@@ -424,6 +626,26 @@ async function main() {
   }
 
   await srv.stop();
+
+  // ── 6b. Events with no data in them ─────────────────────────────────────
+  // The controller is trusted, but an event with nothing in it (no data at all,
+  // or null) must be ignored, not take the server down: each handler reads a
+  // field of what it was sent, an uncaught throw stops the server, and the script
+  // and the line on show live in its memory only. Each event is sent to a server
+  // of its own (a fresh one whenever the last was stopped), so that one which does
+  // take the server down can't end the run for the checks that come after.
+  section('A logged-in controller that sends an event with no data');
+  let lone = null;
+  for (const event of ['update-index', 'update-live-text', 'set-intermission']) {
+    if (!lone || !lone.alive()) lone = await startServer();
+    const cookie = await login(lone, 'admin', lone.adminPassword);
+    const before = JSON.stringify(json(await request(lone, '/api/state', { cookie })));
+    for (const data of [undefined, null]) await sendEvent(lone, { type: 'controller', cookie, event, data, ack: false, wait: 400 });
+    const after = JSON.stringify(json(await request(lone, '/api/state', { cookie })));
+    check(lone.alive() && before !== 'null' && after === before,
+          `${event} with no data is ignored, and the server keeps running`);
+  }
+  await lone.stop();
 
   // ── 7. The limit on remembered IDs ──────────────────────────────────────
   section('The limit on remembered IDs (the server is started with it lowered to 5)');
